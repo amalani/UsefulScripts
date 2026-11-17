@@ -168,7 +168,8 @@ function writeStatus_(kv) {
   sh.getRange(1, 1, rows.length, 1).setFontWeight('bold');
   sh.setColumnWidth(1, 200);
   sh.setColumnWidth(2, 420);
-  stampStatus_(kv['Mode'] ? 'scan chunk (' + kv['Mode'] + ')' : 'scan chunk');
+  const what = /^Queued/.test(String(kv['State'])) ? 'scan queued' : 'scan chunk';
+  stampStatus_(kv['Mode'] ? what + ' (' + kv['Mode'] + ')' : what);
 }
 
 /** Status!C1 = when anything last ran (a scan chunk or a refresh), C2 = what ran. */

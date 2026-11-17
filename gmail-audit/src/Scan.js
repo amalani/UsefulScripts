@@ -33,8 +33,11 @@ function newJob_(mode, q, minMs) {
 
 function beginInitial_() {
   PROP.deleteProperty('CURSOR_MS');
-  setJob_(newJob_('initial', '', 0));
+  const job = newJob_('initial', '', 0);
+  setJob_(job);
   scheduleContinue_();
+  writeStatus_(statusKv_(job, 0, 'Queued: first chunk starts in about ' + CONFIG.CONTINUE_DELAY_MIN + ' minute(s)',
+    '', 'Queued at', new Date()));
 }
 
 /** Trigger / menu entry point: do one chunk of the current job, then re-schedule if it isn't finished. */
@@ -92,6 +95,8 @@ function runJobChunk_() {
   HARD_DEADLINE = t0 + 5.3 * 60 * 1000;
   const data = loadSenders_();
   let done = false, errMsg = '';
+  const RUNNING = 'Running a chunk (counts below are live; the Senders tab updates when the chunk ends, ~5 min)';
+  writeStatus_(statusKv_(job, data.list.length, RUNNING, '', 'Chunk started', new Date(t0)));
 
   try {
     while (Date.now() - t0 < CONFIG.TIME_BUDGET_MS) {
@@ -114,6 +119,7 @@ function runJobChunk_() {
       job.tail = page.ids.slice(-TAIL_KEEP);
       job.token = page.nextToken;
       if (!job.token) { done = true; break; }
+      writeStatus_(statusKv_(job, data.list.length, RUNNING, '', 'Chunk started', new Date(t0)));
     }
     job.fails = 0;
   } catch (e) {
@@ -140,17 +146,22 @@ function runJobChunk_() {
     state = 'Running; next chunk in about ' + CONFIG.CONTINUE_DELAY_MIN + ' minute(s)';
   }
 
+  writeStatus_(statusKv_(job, data.list.length, state, errMsg, 'Last chunk finished', new Date()));
+}
+
+/** The rows of the Status tab. Called when a job is queued, when a chunk starts, after every page, and at the end. */
+function statusKv_(job, senders, state, errMsg, timeLabel, time) {
   const cursor = Number(PROP.getProperty('CURSOR_MS')) || 0;
-  writeStatus_({
+  return {
     'State': state,
     'Mode': job.mode,
     'Messages listed so far': job.processed,
     'Messages counted': job.counted,
-    'Senders in sheet': data.list.length,
-    'Last chunk finished': new Date(),
+    'Senders found': senders,
+    [timeLabel]: time,
     'Counted up to (newest mail)': cursor ? new Date(cursor) : '(not set yet)',
-    'Last error': errMsg,
+    'Last error': errMsg || '',
     'Fetch stats (this run)': 'batches ' + FETCH_STATS.batches + ', rate-limited parts ' + FETCH_STATS.rateLimitedParts +
       ', other failed parts ' + FETCH_STATS.otherFailedParts + ', single-get fallbacks ' + FETCH_STATS.singleGets
-  });
+  };
 }

@@ -47,6 +47,19 @@ One SQLite file in the data dir (`GMAIL_MOVE_DATA`, default: this folder). It re
 .venv/bin/python gmail_move.py --stats      # moved/failed MB per filter + the last 10 runs (read-only, no login)
 .venv/bin/python gmail_move.py --failures   # messages that hit an error, with the reason (still in source; next run retries)
 ```
+**Interrupted runs** (laptop shut down, power loss, killed): nothing is lost. Each message is committed to
+`moved.db` as it is handled (`synchronous=FULL`), and the run's totals are updated after every message, so
+`--stats` shows what the run did before it stopped. A `copied` message (imported, source not trashed) is finished
+by the next run. On a clean shutdown (SIGTERM/SIGHUP) the run records `interrupted: ...` in its note. An
+interrupted run stays "NOT FINISHED" in `--stats` until you close it:
+```bash
+.venv/bin/python gmail_move.py --close-run 7        # mark run #7 finished (totals rebuilt from its messages)
+.venv/bin/python gmail_move.py --close-run all      # every unfinished run
+```
+It ends the run at the time of its last message and tags it `closed manually`. It refuses while a run is really
+in progress. Only `run_auto.sh`'s old lock file was removed: the in-script flock is released by the OS if the run dies,
+so a crash can't leave a stale lock that blocks every later scheduled run.
+
 For anything else, `sqlite3 moved.db` works, e.g. `SELECT sender, COUNT(*) FROM messages GROUP BY 1 ORDER BY 2 DESC LIMIT 20;`
 
 ## One-time setup (do this on a machine with a browser)

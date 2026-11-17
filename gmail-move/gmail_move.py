@@ -5,7 +5,7 @@ Copy (users.messages.import, keeps original sender/date/body) then trash the sou
 Config (filters + limits) is a JSON file, see filters.example.json. Default is a dry run;
 --execute moves for real; --auto is the unattended mode used by the scheduler.
 """
-import argparse, base64, fcntl, io, json, os, sqlite3, sys, traceback
+import argparse, base64, fcntl, io, json, os, signal, sqlite3, sys, traceback
 from datetime import datetime
 from email.parser import BytesHeaderParser
 from pathlib import Path
@@ -79,7 +79,8 @@ CREATE TABLE IF NOT EXISTS runs (
     mode     TEXT,              -- execute | auto
     moved    INTEGER DEFAULT 0,
     failed   INTEGER DEFAULT 0,
-    bytes    INTEGER DEFAULT 0
+    bytes    INTEGER DEFAULT 0,
+    note     TEXT               -- why it ended early (interrupted: SIGTERM ...) or "closed manually"
 );
 CREATE TABLE IF NOT EXISTS messages (
     src_id   TEXT PRIMARY KEY,  -- Gmail id in the SOURCE account
@@ -112,7 +113,10 @@ def open_db(migrate=True):
     db = sqlite3.connect(DB_FILE, timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=" + os.environ.get("GMAIL_MOVE_JOURNAL", "WAL"))
+    db.execute("PRAGMA synchronous=FULL")  # every message is committed to disk, so a power loss keeps all progress
     db.executescript(SCHEMA)
+    if "note" not in [c["name"] for c in db.execute("PRAGMA table_info(runs)")]:
+        db.execute("ALTER TABLE runs ADD COLUMN note TEXT")  # db created by an earlier version
     if migrate:
         import_legacy_state(db)
     return db
@@ -162,6 +166,35 @@ def record_failure(db, mid, flt, err, run_id):
         (mid, flt["name"], str(err)[:500], run_id, now()))
 
 
+def save_progress(db, run_id, moved, failed, nbytes):
+    """Run totals are written after every message, so an interrupted run still reports what it did."""
+    db.execute("UPDATE runs SET moved=?, failed=?, bytes=? WHERE id=?", (moved, failed, nbytes, run_id))
+
+
+def close_runs(db, wanted):
+    """Mark unfinished runs as complete after an interruption. Totals are rebuilt from the messages table
+    and the end time is the last thing the run did. Refuses while a run is actually in progress."""
+    acquire_run_lock()  # exits if a run holds the lock: it is not "interrupted", it is running
+    open_runs = [r["id"] for r in db.execute("SELECT id FROM runs WHERE finished IS NULL ORDER BY id")]
+    ids = open_runs if wanted == ["all"] else [int(w) for w in wanted]
+    for rid in ids:
+        r = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        if not r:
+            print(f"run #{rid}: no such run"); continue
+        if r["finished"]:
+            print(f"run #{rid}: already finished at {r['finished']}"); continue
+        t = db.execute("""SELECT SUM(status IN ('copied','trashed')) moved, SUM(error IS NOT NULL) failed,
+                                 COALESCE(SUM(CASE WHEN status IN ('copied','trashed') THEN size END), 0) b,
+                                 MAX(updated) last FROM messages WHERE run_id=?""", (rid,)).fetchone()
+        db.execute("UPDATE runs SET finished=?, moved=?, failed=?, bytes=?, note=? WHERE id=?",
+                   (t["last"] or r["started"], t["moved"] or 0, t["failed"] or 0, t["b"],
+                    ((r["note"] + "; ") if r["note"] else "") + "closed manually", rid))
+        print(f"run #{rid}: closed. moved {t['moved'] or 0}, failed {t['failed'] or 0}, {t['b']/1e6:.1f} MB, "
+              f"ended {t['last'] or r['started']}")
+    if not ids:
+        print("no unfinished runs")
+
+
 def print_stats(db):
     rows = db.execute("""SELECT COALESCE(filter, '?') f, status, COUNT(*) n, COALESCE(SUM(size), 0) b
                          FROM messages GROUP BY f, status ORDER BY f, status""").fetchall()
@@ -172,7 +205,8 @@ def print_stats(db):
         print("(nothing recorded yet)")
     print("\nlast runs:")
     for r in db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 10"):
-        end = r["finished"] or "NOT FINISHED (running, or interrupted)"
+        end = (r["finished"] or "NOT FINISHED (running, or interrupted; close with --close-run %d)" % r["id"]) \
+            + (f'  [{r["note"]}]' if r["note"] else "")
         print(f'  #{r["id"]:<4} {r["started"]}  {r["mode"]:8} moved {r["moved"]}, failed {r["failed"]}, '
               f'{r["bytes"]/1e6:.1f} MB  -> {end}')
 
@@ -343,8 +377,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="with --auto: only report, don't move")
     ap.add_argument("--list", action="store_true", help="list configured filters and exit")
     ap.add_argument("--stats", action="store_true", help="show moved/failed totals per filter and recent runs, then exit")
+    ap.add_argument("--close-run", nargs="+", metavar="ID|all",
+                    help="mark interrupted run(s) as finished (ids from --stats, or `all` unfinished); read-only on Gmail")
     ap.add_argument("--failures", action="store_true", help="list messages that hit an error, then exit")
-    if not ({"--list", "--stats", "--failures", "-h", "--help"} & set(sys.argv[1:])):
+    if not ({"--list", "--stats", "--failures", "--close-run", "-h", "--help"} & set(sys.argv[1:])):
         start_log()  # before parsing, so usage/argument errors are logged too
     a = ap.parse_args()
     if a.stats or a.failures:  # read-only: no Gmail login, no run lock, no config needed
@@ -352,6 +388,11 @@ def main():
             sys.exit(f"no database yet ({DB_FILE}); nothing has been moved")
         db = open_db(migrate=False)
         print_stats(db) if a.stats else print_failures(db)
+        return
+    if a.close_run:
+        if not DB_FILE.exists():
+            sys.exit("no database yet; nothing to close")
+        close_runs(open_db(migrate=False), a.close_run)
         return
     cfg = load_config(a.config)
     if a.list:
@@ -391,6 +432,11 @@ def main():
     print(f'mode: {"EXECUTE" if execute else "dry run"}  caps: {max_msgs} msgs / {max_bytes/1e6:.0f} MB per run'
           + (f"  (run #{run_id})" if run_id else ""))
 
+    if execute:  # shutdown / terminal close: unwind so the run records why it stopped (SIGKILL/power loss can't)
+        def _stop(signum, _frame):
+            raise SystemExit(f"interrupted by {signal.Signals(signum).name}")
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _stop)
     try:
         for flt in todo:
             room = max_msgs - done
@@ -412,6 +458,7 @@ def main():
                     print(f"  ! FAILED id={mid}: {e}\n    {describe(src, mid)}")
                     record_failure(db, mid, flt, e, run_id)
                     if LOGFILE: LOGFILE.write(traceback.format_exc() + "\n"); LOGFILE.flush()
+                save_progress(db, run_id, done, failed_total, done_bytes)
                 if n % 25 == 0: print(f"  {n}/{len(ids)}")
             print(f"  moved {ok}, failed {fail}")
         if execute:
@@ -421,7 +468,11 @@ def main():
             print("\nDry run only. Re-run with --execute to move.")
     finally:
         if execute:  # counts are kept even if the run is interrupted; `finished` stays empty in that case
-            db.execute("UPDATE runs SET moved=?, failed=?, bytes=? WHERE id=?", (done, failed_total, done_bytes, run_id))
+            save_progress(db, run_id, done, failed_total, done_bytes)
+            exc = sys.exc_info()[1]
+            if exc is not None:
+                msg = str(exc) if isinstance(exc, SystemExit) and exc.code else type(exc).__name__
+                db.execute("UPDATE runs SET note=? WHERE id=?", (f"interrupted: {msg}"[:200], run_id))
 
 
 if __name__ == "__main__":

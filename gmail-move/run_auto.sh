@@ -7,9 +7,7 @@ cd "$(dirname "$0")" || exit 1
 LOG="${GMAIL_MOVE_DATA:-.}/auto.log"
 exec >>"$LOG" 2>&1
 echo "=== $(date) ==="
-LOCK="${TMPDIR:-/tmp}/gmail-move.lock"
-mkdir "$LOCK" 2>/dev/null || { echo "previous run still active, skipping"; exit 0; }
-trap 'rmdir "$LOCK"' EXIT
+# No lock file here: gmail_move.py holds an flock that the OS drops if the run dies (crash, shutdown, power loss).
 [ "$SELF_UPDATE" = "1" ] && { git pull --ff-only || echo "WARN: self-update failed"; }
 if [ -n "$CONFIG_REPO" ]; then
   git -C "$CONFIG_REPO" pull --ff-only || echo "WARN: config pull failed, using last checkout"

@@ -5,7 +5,9 @@ Copy (users.messages.import, keeps original sender/date/body) then trash the sou
 Config (filters + limits) is a JSON file, see filters.example.json. Default is a dry run;
 --execute moves for real; --auto is the unattended mode used by the scheduler.
 """
-import argparse, base64, io, json, os, sys
+import argparse, base64, io, json, os, sys, traceback
+from datetime import datetime
+from email.parser import BytesHeaderParser
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -21,6 +23,31 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.modify"]
 STATE_FILE = DATA / "moved.json"  # source msg id -> dest msg id (makes re-runs safe)
 DEFAULT_MAX_PER_RUN, DEFAULT_MAX_MB = 200, 500
 NON_INTERACTIVE = False
+
+
+class Tee:
+    """Mirror everything printed to the screen into the log file too."""
+    def __init__(self, stream, logfile):
+        self.stream, self.logfile = stream, logfile
+    def write(self, text):
+        self.stream.write(text); self.logfile.write(text); self.logfile.flush()
+    def flush(self):
+        self.stream.flush(); self.logfile.flush()
+    def isatty(self):
+        return self.stream.isatty()
+
+
+LOGFILE = None  # set by start_log(); full tracebacks go only here
+
+
+def start_log():
+    global LOGFILE
+    logdir = DATA / "logs"
+    logdir.mkdir(exist_ok=True)
+    path = logdir / f"log.{datetime.now():%y%m%d-%H%M}.txt"
+    f = LOGFILE = open(path, "a", encoding="utf-8")
+    sys.stdout, sys.stderr = Tee(sys.stdout, f), Tee(sys.stderr, f)
+    print(f"log: {path}  (argv: {' '.join(sys.argv[1:])})")
 
 
 def service(role):
@@ -89,9 +116,28 @@ def dry_run(src, ids):
     print("\n".join(sample))
 
 
+def describe(src, mid):
+    """Date / From / Subject of a source message, for error reports."""
+    try:
+        r = src.users().messages().get(userId="me", id=mid, format="metadata",
+                                       metadataHeaders=["Date", "From", "Subject"]).execute(num_retries=2)
+        h = {x["name"]: x["value"] for x in r["payload"]["headers"]}
+        return f'{r.get("sizeEstimate",0)/1e6:.2f} MB | {h.get("Date","")} | {h.get("From","")} | {h.get("Subject","")}'
+    except Exception:
+        return "(could not read message details)"
+
+
 def move_one(src, dst, mid, flt, state, label_cache):
     """Returns bytes copied (0 if it had already been copied earlier)."""
     size = 0
+    if mid in state:
+        # Never trash the source unless the destination copy still exists (it may have been deleted by hand).
+        try:
+            m = dst.users().messages().get(userId="me", id=state[mid], format="minimal").execute(num_retries=5)
+            if "TRASH" in m.get("labelIds", []): del state[mid]
+        except Exception as e:
+            if getattr(getattr(e, "resp", None), "status", None) == 404: del state[mid]
+            else: raise
     if mid not in state:
         raw = src.users().messages().get(userId="me", id=mid, format="raw").execute(num_retries=5)
         labels = [get_label_id(dst, flt["label"], label_cache)]
@@ -100,6 +146,8 @@ def move_one(src, dst, mid, flt, state, label_cache):
         if flt.get("inbox"): labels.append("INBOX")
         data = base64.urlsafe_b64decode(raw["raw"])
         size = len(data)
+        hdr = BytesHeaderParser().parsebytes(data[:20000])
+        print(f'  + {size/1e6:6.2f} MB  {str(hdr.get("Date",""))[:25]:25}  {str(hdr.get("From",""))[:35]:35}  {str(hdr.get("Subject",""))[:60]}')
         media = MediaIoBaseUpload(io.BytesIO(data), mimetype="message/rfc822", resumable=size > 4_000_000)
         res = dst.users().messages().import_(
             userId="me", body={"labelIds": labels}, media_body=media,
@@ -156,8 +204,9 @@ def main():
     ap.add_argument("--auto", action="store_true", help="unattended: execute, never open a browser (scheduler)")
     ap.add_argument("--dry-run", action="store_true", help="with --auto: only report, don't move")
     ap.add_argument("--list", action="store_true", help="list configured filters and exit")
+    if not ({"--list", "-h", "--help"} & set(sys.argv[1:])):
+        start_log()  # before parsing, so usage/argument errors are logged too
     a = ap.parse_args()
-
     cfg = load_config(a.config)
     if a.list:
         print(f'max_per_run={cfg.get("max_per_run", DEFAULT_MAX_PER_RUN)} max_mb_per_run={cfg.get("max_mb_per_run", DEFAULT_MAX_MB)}')
@@ -204,7 +253,8 @@ def main():
             try:
                 done_bytes += move_one(src, dst, mid, flt, state, label_cache); ok += 1; done += 1
             except Exception as e:
-                fail += 1; print(f"  ! {mid}: {e}")
+                fail += 1; print(f"  ! FAILED id={mid}: {e}\n    {describe(src, mid)}")
+                if LOGFILE: LOGFILE.write(traceback.format_exc() + "\n"); LOGFILE.flush()
             if n % 25 == 0: print(f"  {n}/{len(ids)}")
         print(f"  moved {ok}, failed {fail}")
     if execute:

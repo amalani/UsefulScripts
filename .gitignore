@@ -13,3 +13,4 @@ __pycache__/
 gmail-move/auto.log
 gmail-move/filters.json
 gmail-move/filters.txt
+gmail-move/logs/

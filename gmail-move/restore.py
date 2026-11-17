@@ -2,6 +2,12 @@
 """Undo gmail_move.py: bring moved messages back out of the SOURCE account's Trash.
 
 Reads moved.db (source id -> destination id). Dry run by default.
+You must say WHICH messages (combine selectors; a message must match all of them), or pass --all:
+  --sender TEXT  --subject TEXT   case-insensitive substring of the From / Subject recorded when it was moved
+  --filter NAME                   moved by that rule (the label name, see --stats)
+  --run N                         moved by run #N
+  --id ID                         a specific source message id (repeatable)
+  --show                          only list the matching messages from moved.db (no Gmail login), then exit
   --execute               untrash the source messages (original labels/Inbox placement come back)
   --remove-dest-copies    also move the copies in the DESTINATION account to its Trash (recoverable 30 days)
                           and mark them 'restored' in moved.db so a later run can move them again
@@ -16,17 +22,39 @@ import gmail_move as gm
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sender"); ap.add_argument("--subject"); ap.add_argument("--filter")
+    ap.add_argument("--run", type=int); ap.add_argument("--id", action="append")
+    ap.add_argument("--all", action="store_true", help="every message in moved.db (no other selector)")
+    ap.add_argument("--show", action="store_true", help="list matching messages from moved.db and exit")
     ap.add_argument("--execute", action="store_true", help="actually restore (default: dry run)")
     ap.add_argument("--remove-dest-copies", action="store_true", help="also trash the copies in the destination")
     a = ap.parse_args()
 
-    gm.start_log()
-    db = gm.open_db()
-    state = {r["src_id"]: r["dst_id"] for r in
-             db.execute("SELECT src_id, dst_id FROM messages WHERE dst_id IS NOT NULL ORDER BY updated")}
+    selectors = [a.sender, a.subject, a.filter, a.run, a.id]
+    if not a.all and not any(x is not None for x in selectors):
+        ap.error("say which messages: --sender/--subject/--filter/--run/--id, or --all")
+    if a.all and any(x is not None for x in selectors):
+        ap.error("--all can't be combined with other selectors")
+    if not a.show:
+        gm.start_log()
+    db = gm.open_db(migrate=False)
+    where, args = ["dst_id IS NOT NULL"], []
+    if a.sender:  where.append("sender LIKE ?");  args.append(f"%{a.sender}%")
+    if a.subject: where.append("subject LIKE ?"); args.append(f"%{a.subject}%")
+    if a.filter:  where.append("filter = ?");     args.append(a.filter)
+    if a.run is not None: where.append("run_id = ?"); args.append(a.run)
+    if a.id:      where.append("src_id IN (%s)" % ",".join("?" * len(a.id))); args += a.id
+    rows = db.execute(f"SELECT * FROM messages WHERE {' AND '.join(where)} ORDER BY updated", args).fetchall()
+    state = {r["src_id"]: r["dst_id"] for r in rows}
     if not state:
-        sys.exit("moved.db has no copied messages: nothing to restore")
-    print(f"{len(state)} messages recorded in moved.db  mode: {'EXECUTE' if a.execute else 'dry run'}")
+        sys.exit("no moved messages match those selectors")
+    if a.show:
+        for r in rows:
+            print(f'{r["src_id"]}  [{r["filter"]}] {r["status"]:8} {(r["size"] or 0)/1e6:6.2f} MB  run #{r["run_id"]}  '
+                  f'{(r["msg_date"] or "")[:25]} | {(r["sender"] or "")[:35]} | {(r["subject"] or "")[:60]}')
+        print(f"\n{len(rows)} message(s) match")
+        return
+    print(f"{len(state)} matching messages in moved.db  mode: {'EXECUTE' if a.execute else 'dry run'}")
     src, _ = gm.service("source")
     dst, _ = gm.service("dest") if a.remove_dest_copies else (None, None)
 

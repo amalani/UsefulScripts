@@ -47,6 +47,19 @@ One SQLite file in the data dir (`GMAIL_MOVE_DATA`, default: this folder). It re
 .venv/bin/python gmail_move.py --stats      # moved/failed MB per filter + the last 10 runs (read-only, no login)
 .venv/bin/python gmail_move.py --failures   # messages that hit an error, with the reason (still in source; next run retries)
 ```
+**Undo specific moves** (the rule moved mail you did not want moved): `restore.py` needs you to say which
+messages, so it can never restore everything by accident. Selectors combine (all must match):
+```bash
+.venv/bin/python restore.py --show --sender landlord@x.com          # list matches from moved.db, no login
+.venv/bin/python restore.py --sender landlord@x.com                 # dry run: checks Gmail, shows what it would restore
+.venv/bin/python restore.py --sender landlord@x.com --execute --remove-dest-copies
+```
+Other selectors: `--subject TEXT`, `--filter NAME`, `--run N`, `--id MSGID` (repeatable), `--all`. Restore takes the
+source copy out of Trash (it lands back in its original labels/Inbox); `--remove-dest-copies` also trashes the
+copy in the destination and marks the row `restored`. Then **exclude those messages in `filters.txt`**
+(e.g. `-from:landlord@x.com`) or the next run moves them again. Messages moved before `moved.db` existed have no
+sender/subject recorded, so select those with `--id` or `--filter "(from moved.json)"`.
+
 **Interrupted runs** (laptop shut down, power loss, killed): nothing is lost. Each message is committed to
 `moved.db` as it is handled (`synchronous=FULL`), and the run's totals are updated after every message, so
 `--stats` shows what the run did before it stopped. A `copied` message (imported, source not trashed) is finished

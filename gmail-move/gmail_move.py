@@ -5,7 +5,7 @@ Copy (users.messages.import, keeps original sender/date/body) then trash the sou
 Config (filters + limits) is a JSON file, see filters.example.json. Default is a dry run;
 --execute moves for real; --auto is the unattended mode used by the scheduler.
 """
-import argparse, base64, io, json, os, sys, traceback
+import argparse, base64, fcntl, io, json, os, sys, traceback
 from datetime import datetime
 from email.parser import BytesHeaderParser
 from pathlib import Path
@@ -74,7 +74,25 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state))
+    """Merge with whatever is on disk (another run may have added entries), then write atomically."""
+    merged = load_state()
+    merged.update(state)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(merged))
+    os.replace(tmp, STATE_FILE)
+
+
+_LOCK = None
+
+
+def acquire_run_lock():
+    """Only one moving run at a time (a second run would overwrite the first one's moved.json)."""
+    global _LOCK
+    _LOCK = open(DATA / "gmail_move.lock", "w")
+    try:
+        fcntl.flock(_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("another gmail_move run is already in progress; exiting")
 
 
 def list_ids(svc, query, limit):
@@ -229,6 +247,8 @@ def main():
     max_msgs = a.max or cfg.get("max_per_run", DEFAULT_MAX_PER_RUN)
     max_bytes = cfg.get("max_mb_per_run", DEFAULT_MAX_MB) * 1_000_000
 
+    if execute:
+        acquire_run_lock()
     src, src_email = service("source")
     dst, dst_email = service("dest")
     if src_email == dst_email:

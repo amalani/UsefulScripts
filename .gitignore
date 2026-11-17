@@ -14,3 +14,5 @@ gmail-move/auto.log
 gmail-move/filters.json
 gmail-move/filters.txt
 gmail-move/logs/
+gmail-move/gmail_move.lock
+gmail-move/moved.tmp

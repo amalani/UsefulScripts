@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Undo gmail_move.py: bring moved messages back out of the SOURCE account's Trash.
 
-Reads moved.json (source id -> destination id). Dry run by default.
+Reads moved.db (source id -> destination id). Dry run by default.
   --execute               untrash the source messages (original labels/Inbox placement come back)
   --remove-dest-copies    also move the copies in the DESTINATION account to its Trash (recoverable 30 days)
-                          and forget them in moved.json so a later run can move them again
+                          and mark them 'restored' in moved.db so a later run can move them again
 Without --remove-dest-copies the destination keeps its copies (you'd just have the mail in both accounts).
 Note: restored mail still matches your filters; edit filters.txt first or the next run moves it again.
 """
-import argparse, json, shutil, sys
+import argparse, sqlite3, sys
 from datetime import datetime
 
 import gmail_move as gm
@@ -21,15 +21,21 @@ def main():
     a = ap.parse_args()
 
     gm.start_log()
-    state = gm.load_state()
+    db = gm.open_db()
+    state = {r["src_id"]: r["dst_id"] for r in
+             db.execute("SELECT src_id, dst_id FROM messages WHERE dst_id IS NOT NULL ORDER BY updated")}
     if not state:
-        sys.exit("moved.json is empty: nothing to restore")
-    print(f"{len(state)} messages recorded in moved.json  mode: {'EXECUTE' if a.execute else 'dry run'}")
+        sys.exit("moved.db has no copied messages: nothing to restore")
+    print(f"{len(state)} messages recorded in moved.db  mode: {'EXECUTE' if a.execute else 'dry run'}")
     src, _ = gm.service("source")
     dst, _ = gm.service("dest") if a.remove_dest_copies else (None, None)
 
     if a.execute:
-        shutil.copy(gm.STATE_FILE, gm.STATE_FILE.with_name(f"moved.backup.{datetime.now():%y%m%d-%H%M%S}.json"))
+        backup = gm.DATA / f"moved.backup.{datetime.now():%y%m%d-%H%M%S}.db"
+        out = sqlite3.connect(backup)
+        db.backup(out)  # consistent snapshot even if another run is writing
+        out.close()
+        print(f"backup of moved.db: {backup}")
 
     in_trash = missing = restored = failed = 0
     for n, (sid, did) in enumerate(list(state.items()), 1):
@@ -52,7 +58,9 @@ def main():
                     print(f"  would restore: {desc}")
             if a.execute and dst is not None:
                 dst.users().messages().trash(userId="me", id=did).execute(num_retries=5)
-                del state[sid]; gm.save_state(state)
+                # keep the history; with no dst_id a later run treats it as not copied and moves it again
+                db.execute("UPDATE messages SET status='restored', dst_id=NULL, error=NULL, updated=? WHERE src_id=?",
+                           (gm.now(), sid))
         except Exception as e:
             failed += 1
             print(f"  ! FAILED source id={sid}: {e}")

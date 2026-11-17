@@ -2,7 +2,7 @@
 # Scheduler entry point (works on macOS and Linux/NAS). Pulls latest, then runs all filters unattended.
 #   CONFIG_REPO=/path/to/private-checkout   optional: git-pull it, use its filters.txt
 #   SELF_UPDATE=1                           optional: git-pull this script's own repo first
-#   GMAIL_MOVE_DATA=/path                   where credentials/tokens/moved.json live (default: script dir)
+#   GMAIL_MOVE_DATA=/path                   where credentials/tokens/moved.db live (default: script dir)
 cd "$(dirname "$0")" || exit 1
 LOG="${GMAIL_MOVE_DATA:-.}/auto.log"
 exec >>"$LOG" 2>&1

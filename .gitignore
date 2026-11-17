@@ -8,11 +8,15 @@ node_modules/
 gmail-move/credentials.json
 gmail-move/token_*.json
 gmail-move/moved.json
+gmail-move/moved.db
+gmail-move/moved.db-wal
+gmail-move/moved.db-shm
 gmail-move/.venv/
 __pycache__/
 gmail-move/auto.log
 gmail-move/filters.json
 gmail-move/filters.txt
 gmail-move/logs/
+gmail-move/moved.backup.*
 gmail-move/gmail_move.lock
 gmail-move/moved.tmp

@@ -26,7 +26,28 @@ also still work.)
 .venv/bin/python gmail_move.py --filter moved/big   # just one rule (rules are named by their label)
 .venv/bin/python gmail_move.py --query "from:foo@bar.com" --label moved/foo
 ```
-Re-running is safe: `moved.json` records copied messages, so nothing is duplicated; unread/starred are kept.
+Re-running is safe: every message is recorded in `moved.db` (SQLite), so nothing is duplicated; unread/starred are kept.
+
+## State: `moved.db`
+One SQLite file in the data dir (`GMAIL_MOVE_DATA`, default: this folder). It replaces `moved.json`.
+
+- **messages**: one row per message handled: source id, destination id, filter, size, date, sender, subject, last
+  error, run id. Status is `copied` (imported, source not trashed yet, e.g. a crash or a failed trash), `trashed`
+  (done), `failed` (never imported) or `restored` (put back by `restore.py`). Only headers are stored, never bodies. It is a metadata index of your mailbox, so
+  keep it out of git (the repo's `.gitignore` does).
+- **runs**: one row per `--execute` / `--auto` run with args, start/end, moved/failed counts and bytes. A run with
+  no end time is still going or was interrupted.
+- Safe for parallel runs: each message is its own write (WAL mode, 30s lock wait), and there is no whole-file rewrite.
+- An existing `moved.json` is imported on every start (never modified), so older copies of the script still running
+  against the same data dir are not forgotten. Delete it once nothing old is running.
+- **Network share caveat:** SQLite locking is unreliable over NFS/SMB. Keep the data dir on a local disk, or set
+  `GMAIL_MOVE_JOURNAL=DELETE` if it has to be on a share.
+
+```bash
+.venv/bin/python gmail_move.py --stats      # moved/failed MB per filter + the last 10 runs (read-only, no login)
+.venv/bin/python gmail_move.py --failures   # messages that hit an error, with the reason (still in source; next run retries)
+```
+For anything else, `sqlite3 moved.db` works, e.g. `SELECT sender, COUNT(*) FROM messages GROUP BY 1 ORDER BY 2 DESC LIMIT 20;`
 
 ## One-time setup (do this on a machine with a browser)
 1. https://console.cloud.google.com: create a project, enable the **Gmail API**.
@@ -45,7 +66,7 @@ prevents overlapping runs) -> log to `auto.log`. Environment variables:
 |---|---|
 | `CONFIG_REPO` | path to a checkout of your private repo containing `filters.txt`; pulled before every run |
 | `SELF_UPDATE=1` | `git pull` the repo this script lives in first (use if the whole script is in your private repo) |
-| `GMAIL_MOVE_DATA` | dir holding `credentials.json`, tokens, `moved.json`, `auto.log` (default: script dir). Keep out of git |
+| `GMAIL_MOVE_DATA` | dir holding `credentials.json`, tokens, `moved.db`, `auto.log` (default: script dir). Keep out of git |
 
 **NAS / headless:** do the setup above on your Mac, then copy `credentials.json`, `token_source.json`,
 `token_dest.json` into the NAS data dir. Cron example (daily 03:00):

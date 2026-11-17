@@ -145,6 +145,24 @@ def describe(src, mid):
         return "(could not read message details)"
 
 
+def import_message(dst, data, labels):
+    """Import raw RFC822 bytes into dst.
+
+    Small messages go as a single multipart request, but the client library builds that body as text, which fails with
+    "'ascii' codec can't encode character '\\udc92'" when the message has raw 8-bit bytes (e.g. an undeclared
+    Windows-1252 apostrophe). A resumable upload sends the bytes untouched, so retry that way on that error.
+    """
+    for resumable in (len(data) > 4_000_000, True):
+        try:
+            media = MediaIoBaseUpload(io.BytesIO(data), mimetype="message/rfc822", resumable=resumable)
+            return dst.users().messages().import_(
+                userId="me", body={"labelIds": labels}, media_body=media,
+                internalDateSource="dateHeader", neverMarkSpam=True).execute(num_retries=5)
+        except UnicodeEncodeError:
+            if resumable:
+                raise
+
+
 def move_one(src, dst, mid, flt, state, label_cache):
     """Returns bytes copied (0 if it had already been copied earlier)."""
     size = 0
@@ -166,10 +184,7 @@ def move_one(src, dst, mid, flt, state, label_cache):
         size = len(data)
         hdr = BytesHeaderParser().parsebytes(data[:20000])
         print(f'  + {size/1e6:6.2f} MB  {str(hdr.get("Date",""))[:25]:25}  {str(hdr.get("From",""))[:35]:35}  {str(hdr.get("Subject",""))[:60]}')
-        media = MediaIoBaseUpload(io.BytesIO(data), mimetype="message/rfc822", resumable=size > 4_000_000)
-        res = dst.users().messages().import_(
-            userId="me", body={"labelIds": labels}, media_body=media,
-            internalDateSource="dateHeader", neverMarkSpam=True).execute(num_retries=5)
+        res = import_message(dst, data, labels)
         state[mid] = res["id"]
         save_state(state)
     src.users().messages().trash(userId="me", id=mid).execute(num_retries=5)

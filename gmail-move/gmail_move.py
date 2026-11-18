@@ -318,6 +318,7 @@ def move_one(src, dst, mid, flt, db, run_id, label_cache):
         labels = [get_label_id(dst, flt["label"], label_cache)]
         if "UNREAD" in raw.get("labelIds", []): labels.append("UNREAD")
         if "STARRED" in raw.get("labelIds", []): labels.append("STARRED")
+        if "SENT" in raw.get("labelIds", []): labels.append("SENT")  # keeps mail you sent in the destination's Sent
         if flt.get("inbox"): labels.append("INBOX")
         data = base64.urlsafe_b64decode(raw["raw"])
         size = len(data)

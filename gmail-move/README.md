@@ -15,7 +15,7 @@ max_mb_per_run = 500     # total size per run (default 500)
 moved/big         | larger:10M older_than:30d              | 100
 moved/newsletters | from:(a@x.com OR b@y.org)
 ```
-Anything you can type in the Gmail search box works as the query. A number caps that one rule; `inbox` lands
+Several rules may share one label (their mail all lands under it; `--filter LABEL` runs them all, and `--stats` totals them together). Anything you can type in the Gmail search box works as the query. A number caps that one rule; `inbox` lands
 moved mail in the destination Inbox instead of archiving it under the label. `#` starts a comment. Rules run in
 order, so put the most valuable first; once a run cap is hit the rest wait for the next run. (`.json` configs
 also still work.)

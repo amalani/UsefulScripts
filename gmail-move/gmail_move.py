@@ -357,7 +357,9 @@ def load_config(path):
     path = Path(path)
     cfg = json.loads(path.read_text()) if path.suffix == ".json" else parse_text_config(path.read_text())
     names = [f["name"] for f in cfg["filters"]]
-    if len(names) != len(set(names)): sys.exit("duplicate filter names/labels in config")
+    # In .txt configs the name is the label, and several rules may share one label on purpose.
+    # JSON configs name rules explicitly, so there a repeated name is a mistake.
+    if path.suffix == ".json" and len(names) != len(set(names)): sys.exit("duplicate filter names in config")
     for f in cfg["filters"]:
         if not all(k in f for k in ("name", "query", "label")):
             sys.exit(f"filter needs name, query, label: {f}")
@@ -408,10 +410,10 @@ def main():
         if not a.label: ap.error("--query requires --label")
         todo = [{"name": "adhoc", "query": a.query, "label": a.label}]
     else:
-        by = {f["name"]: f for f in cfg["filters"]}
+        by = {f["name"] for f in cfg["filters"]}
         missing = [n for n in (a.filter or []) if n not in by]
         if missing: ap.error(f"unknown filter(s): {missing}")
-        todo = [by[n] for n in a.filter] if a.filter else cfg["filters"]
+        todo = [f for f in cfg["filters"] if f["name"] in a.filter] if a.filter else cfg["filters"]  # a name picks every rule sharing it
 
     max_msgs = a.max or cfg.get("max_per_run", DEFAULT_MAX_PER_RUN)
     max_bytes = cfg.get("max_mb_per_run", DEFAULT_MAX_MB) * 1_000_000

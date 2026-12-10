@@ -72,6 +72,7 @@ deleteBufferDays: number - Days to wait before deletion
 Safety Features
 -------------
 - Debug mode for testing
+- Auto delete skips conversations that are starred or that you replied to
 - Email notifications
 - Configurable retention periods
 - Process limits
@@ -365,6 +366,55 @@ class GmailTagger extends GmailCleanerBase {
 
 // Auto Delete Class (deletes tagged emails)
 class GmailAutoDeleter extends GmailCleanerBase {
+    // Your own addresses (account + send-as aliases), lower case
+    getMyAddresses() {
+        if (!this.myAddresses) {
+            this.myAddresses = [Session.getEffectiveUser().getEmail()]
+                .concat(GmailApp.getAliases())
+                .map(address => address.toLowerCase());
+        }
+        return this.myAddresses;
+    }
+
+    isFromMe(message) {
+        var from = message.getFrom();
+        var match = from.match(/<([^<>]*)>\s*$/);
+        var address = (match ? match[1] : from).trim().toLowerCase();
+        return this.getMyAddresses().includes(address);
+    }
+
+    // Conversations with a starred message, or one you sent, are never deleted
+    isProtected(thread, messages) {
+        return thread.hasStarredMessages() || messages.some(message => this.isFromMe(message));
+    }
+
+    // Collects up to `limit` deletable threads. Pages past protected ones so they
+    // don't use up the limit on every run.
+    findDeletableThreads(filter, limit) {
+        var found = [];
+        var skipped = 0;
+
+        for (var start = 0; found.length < limit; start += limit) {
+            var threads = GmailApp.search(filter, start, limit);
+            for (var i = 0; i < threads.length && found.length < limit; i++) {
+                var messages = GmailApp.getMessagesForThread(threads[i]);
+                if (this.isProtected(threads[i], messages)) {
+                    skipped++;
+                } else {
+                    found.push({ thread: threads[i], messages: messages });
+                }
+            }
+            if (threads.length < limit) {
+                break;
+            }
+        }
+
+        if (skipped > 0) {
+            console.log("Kept " + skipped + " conversations that are starred or that you replied to");
+        }
+        return found;
+    }
+
     processEmails(filterConfig) {
         var label = filterConfig.label;
         var days = filterConfig.daysToKeep;
@@ -392,15 +442,15 @@ class GmailAutoDeleter extends GmailCleanerBase {
         var count = 0;
         
         try {
-            var threads = GmailApp.search(filter, 0, limit);
-            for (var thread = 0; thread < threads.length; thread++) {
-                var messages = GmailApp.getMessagesForThread(threads[thread]);
+            var deletable = this.findDeletableThreads(filter, limit);
+            for (var thread = 0; thread < deletable.length; thread++) {
+                var messages = deletable[thread].messages;
                 for (var message = 0; message < messages.length; message++) {
                     var email = messages[message];
 
                     console.log("\t" + email.getDate().toISOString().split("T")[0] + " " + email.getFrom() + ": " + email.getSubject());
 
-                    fields.push(this.createEmailField(email, threads[thread]));
+                    fields.push(this.createEmailField(email, deletable[thread].thread));
                     
                     if (!debug) {
                         email.moveToTrash();

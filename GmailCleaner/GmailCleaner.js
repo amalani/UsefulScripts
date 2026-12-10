@@ -134,7 +134,10 @@ class GmailCleanerBase {
     // Shared Label Utilities
     getDeleteLabelPrefix(debug) {
         var deleteLabelPrefix = "d";
-        return GMailLabelUtils.getOrCreateLabel(deleteLabelPrefix);
+        GMailLabelUtils.getOrCreateLabel(deleteLabelPrefix);
+        // Return the name, not the label object: calling getName() on Gmail objects
+        // intermittently fails with "Could not locate target object".
+        return deleteLabelPrefix;
     }
 
     getDeleteLabelByCadence(debug, cadence, dt) {
@@ -145,7 +148,7 @@ class GmailCleanerBase {
         if (cadence == "weekly") {
             dtNow = dtNow.getLastSunday();
             suffix = "-w" + dtNow.getWeekNumber();
-            return labelDeletePrefix.getName() + "/" + dtNow.getShortMonthName() + "-" + dtNow.getDate();
+            return labelDeletePrefix + "/" + dtNow.getShortMonthName() + "-" + dtNow.getDate();
         } else if (cadence == "fortnight") {
             if (dtNow.getDate() <= 14) {
                 dtNow.setDate(1);
@@ -155,50 +158,40 @@ class GmailCleanerBase {
             suffix = "-bm";
         } else if (cadence == "yearly") {
             dtNow.setDate(1);
-            return labelDeletePrefix.getName() + "/" + 
+            return labelDeletePrefix + "/" + 
                    Utilities.formatDate(dtNow, Session.getScriptTimeZone(), "yyyy") + suffix;
         } else if (cadence == "monthly") {
             dtNow.setDate(1);
-            return labelDeletePrefix.getName() + "/" + 
+            return labelDeletePrefix + "/" + 
                    Utilities.formatDate(dtNow, Session.getScriptTimeZone(), "yyyy") + 
                    "." + (dt.getMonth() + 1) + "-" + dt.getShortMonthName() + suffix;
         } else if (cadence == "daily") {
-            return labelDeletePrefix.getName() + "/" + dt.getShortMonthName() + "-" + dt.getDate();
+            return labelDeletePrefix + "/" + dt.getShortMonthName() + "-" + dt.getDate();
         } else {
             throw Error("Cadence " + cadence + " not found.");
         }
         
-        return labelDeletePrefix.getName() + "/" + 
+        return labelDeletePrefix + "/" + 
                Utilities.formatDate(dtNow, Session.getScriptTimeZone(), "yyyy-MM-dd") + suffix;
     }
 
-    getDeleteLabel(debug, cadence, dtNow) {
+    // These return label names (strings). Use GMailLabelUtils.getOrCreateLabel(name)
+    // when the label object itself is needed.
+    getDeleteLabelName(debug, cadence, dtNow) {
         var dt = dtNow || new Date();
-        var deleteLabel = this.getDeleteLabelByCadence(debug, cadence, dt);
-        return GMailLabelUtils.getOrCreateLabel(deleteLabel);
+        return this.getDeleteLabelByCadence(debug, cadence, dt);
     }
 
-    getDeleteLabelWithDay(debug, cadence, day, dtNow) {
-        var dt = dtNow || new Date();
-        var labelDelete = this.getDeleteLabel(debug, cadence, dt);
-        var deleteLabel = labelDelete.getName() + "/" + day;
-        return GMailLabelUtils.getOrCreateLabel(deleteLabel);
+    getDeleteLabelTagName(debug) {
+        return this.getDeleteLabelPrefix(debug) + "/t";
     }
 
-    getDeleteLabelTag(debug) {
-        var labelDelete = this.getDeleteLabelPrefix(debug);
-        var deleteLabel = labelDelete.getName() + "/t";
-        return GMailLabelUtils.getOrCreateLabel(deleteLabel);
-    }
-
-    threadHasLabel(thread, label) {
-        var labels = thread.getLabels();
-        for (var i = 0; i < labels.length; i++) {
-            if (labels[i].getName() == label.getName()) {
-                return true;
-            }
-        }
-        return false;
+    threadHasLabel(thread, labelName) {
+        return withRetry(function() {
+            return thread.getLabels().some(function(label) {
+                return label.getName() == labelName;
+            });
+        });
     }
 
     getDeletionDate(bufferDays) {
@@ -305,12 +298,15 @@ class GmailTagger extends GmailCleanerBase {
         cutOff.setDate(cutOff.getDate() - days);
 
         var dtString = Utilities.formatDate(cutOff, Session.getScriptTimeZone(), "yyyy-MM-dd");
-        var deleteTag = this.getDeleteLabelTag(debug);
-        var filter = "label:" + label + " before:" + dtString + " -label:" + deleteTag.getName();
+        var deleteTagName = this.getDeleteLabelTagName(debug);
+        var deleteTag = GMailLabelUtils.getOrCreateLabel(deleteTagName);
+        var filter = "label:" + label + " before:" + dtString + " -label:" + deleteTagName;
 
         var deletionDate = this.getDeletionDate(deleteBufferDays);
-        var deleteLabelDateOnly = this.getDeleteLabel(debug, cadence, deletionDate);
-        var deleteLabelWithDay = this.getDeleteLabelWithDay(debug, cadence, days, deletionDate);
+        var dateLabelName = this.getDeleteLabelName(debug, cadence, deletionDate);
+        var dayLabelName = dateLabelName + "/" + days;
+        var deleteLabelDateOnly = GMailLabelUtils.getOrCreateLabel(dateLabelName);
+        var deleteLabelWithDay = GMailLabelUtils.getOrCreateLabel(dayLabelName);
 
         var fields = [];
         var count = 0;
@@ -318,7 +314,7 @@ class GmailTagger extends GmailCleanerBase {
         try {
             var threads = GmailApp.search(filter, 0, limit);
             for (var thread = 0; thread < threads.length; thread++) {
-                if (this.threadHasLabel(threads[thread], deleteTag)) {
+                if (this.threadHasLabel(threads[thread], deleteTagName)) {
                     continue;
                 }
 
@@ -344,18 +340,18 @@ class GmailTagger extends GmailCleanerBase {
         }
 
         var msg = "<strong>" + days + " days: " + count + "</strong> received before " + cutOff.toDateString() +
-                  " [<a href='https://mail.google.com/mail/u/0/#label/" + deleteLabelWithDay.getName() + "'>" +
-                  deleteLabelWithDay.getName() + "</a>]";
+                  " [<a href='https://mail.google.com/mail/u/0/#label/" + dayLabelName + "'>" +
+                  dayLabelName + "</a>]";
         console.log(msg);
         return { message: msg, deletedCount: count, messageFields: fields };
     }
 
     getNotificationMessage(deletedCount) {
         var deletionDate = this.getDeletionDate(this.config.deleteBufferDays);
-        let label = this.getDeleteLabel(this.config.debug, this.config.cadence, deletionDate);
+        let labelName = this.getDeleteLabelName(this.config.debug, this.config.cadence, deletionDate);
 
         var message = "Tagged " + deletedCount + " messages for deletion - assigned label [<a href='https://mail.google.com/mail/u/0/#label/" +
-                     label.getName() + "'>" + label.getName() + "</a>].<br/>";
+                     labelName + "'>" + labelName + "</a>].<br/>";
         var subject = "Emails tagged for deletion";
 
         if (!this.config.debug) {
@@ -369,28 +365,23 @@ class GmailTagger extends GmailCleanerBase {
 
 // Auto Delete Class (deletes tagged emails)
 class GmailAutoDeleter extends GmailCleanerBase {
-    getAutoDeleteLabelTag(debug) {
-        return GMailLabelUtils.getOrCreateLabel(this.config.auto_delete_label);
-    }
-
     processEmails(filterConfig) {
         var label = filterConfig.label;
         var days = filterConfig.daysToKeep;
         var debug = this.config.debug;
         var limit = this.config.limit;
         
-        var deleteTag = this.getDeleteLabelTag(debug);
+        var deleteTagName = this.getDeleteLabelTagName(debug);
 
         var filter = "";
         if (filterConfig.filterType == FilterType.AUTO_CLEANUP) {
             // Auto filter mode - Use only the auto filter as the label.
             // Example: del/auto-x30 + del/t
-            filter = "label:" + label + " label:" + deleteTag.getName();
+            filter = "label:" + label + " label:" + deleteTagName;
         } else if (filterConfig.filterType == FilterType.LABEL) {
             // Label based auto filter - Use label name + auto filter label presence check
             // Example: del/x30 + del/t + del/auto
-            var autoDeleteTag = this.getAutoDeleteLabelTag(debug);
-            filter = "label:" + label + " label:" + deleteTag.getName() + " label:" + autoDeleteTag.getName();
+            filter = "label:" + label + " label:" + deleteTagName + " label:" + this.config.auto_delete_label;
         } else {
             throw new Error("Invalid filter type: " + filterConfig.filterType);
         }
@@ -450,7 +441,8 @@ function GmailCleanerTagOnly(deleteLabels = false) {
     var runner = new GmailTagger(fullConfig);
     runner.run();
 
-    if (deleteLabels) {
+    // Triggers pass an event object as the first argument, so require an explicit true.
+    if (deleteLabels === true) {
         deleteEmptyLabelsWithConfig(fullConfig);
     }
 }
@@ -461,7 +453,8 @@ function GmailCleanerAutoDelete(deleteLabels = false) {
     var runner = new GmailAutoDeleter(fullConfig);
     runner.run();
 
-    if (deleteLabels) {
+    // Triggers pass an event object as the first argument, so require an explicit true.
+    if (deleteLabels === true) {
         deleteEmptyLabelsWithConfig(fullConfig);
     }
 }

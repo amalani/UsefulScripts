@@ -29,6 +29,22 @@ Date.prototype.getShortMonthName = function() {
     return this.getMonthName().substring(0, 3);
 };
 
+// Retries fn when Apps Script loses its reference to a Gmail object.
+// fn must fetch the objects it uses, so each attempt gets fresh ones.
+function withRetry(fn, attempts = 3) {
+    for (var attempt = 1; ; attempt++) {
+        try {
+            return fn();
+        } catch (e) {
+            if (attempt >= attempts || !String(e).includes("Could not locate target object")) {
+                throw e;
+            }
+            console.log("Retrying after: " + e);
+            Utilities.sleep(1000 * attempt);
+        }
+    }
+}
+
 // Gmail Label Utilities
 var GMailLabelUtils = {
     getLabel: function(labelName) {
@@ -43,10 +59,19 @@ var GMailLabelUtils = {
         return label;
     },
 
-    getNestedLabels: function(parent, allLabels) { 
-        var name = parent.getName() + '/';
-        return allLabels.filter(function(label) {
-            return label.getName().slice(0, name.length) == name;
+    // Reads every label name once. Entries are {label, name}.
+    getLabelEntries: function() {
+        return withRetry(function() {
+            return GmailApp.getUserLabels().map(function(label) {
+                return { label: label, name: label.getName() };
+            });
+        });
+    },
+
+    getNestedLabels: function(parent, allEntries) {
+        var prefix = parent.name + '/';
+        return allEntries.filter(function(entry) {
+            return entry.name.startsWith(prefix);
         });
     },
 
@@ -54,47 +79,36 @@ var GMailLabelUtils = {
         return label.getThreads(0, 1).length == 0;
     },
 
-    isTreeEmpty: function(label, allLabels) {
-        if (!this.isLabelEmpty(label))
-            return false;
-
-        var nested = this.getNestedLabels(label, allLabels);
-
-        for(var j = 0; j < nested.length; j++){
-            if (!this.isTreeEmpty(nested[j], allLabels))
-                return false;
-        }
-
-        return true;
+    isTreeEmpty: function(entry, allEntries) {
+        return [entry].concat(this.getNestedLabels(entry, allEntries)).every(function(e) {
+            return GMailLabelUtils.isLabelEmpty(e.label);
+        });
     },
 
     deleteEmptyLabels: function(config) {
         console.log("Starting label cleanup");
 
-        var allLabels = GmailApp.getUserLabels();
-        var filteredLabels = [];
-        for (var i = 0; i < allLabels.length; i++) {
-            var labelName = allLabels[i].getName();
-            // Look at the label tree structure we want to cleanup
-            if (labelName.startsWith("d/") && !labelName.startsWith("d/x") && !labelName.startsWith("d/t")) {
-                console.log("Filtered label: " + labelName);
-                filteredLabels.push(allLabels[i]);
-            }
-        }
-        
-        var emptyLabels = filteredLabels.filter(function(label){ 
-            return GMailLabelUtils.isTreeEmpty(label, allLabels); 
+        var allEntries = this.getLabelEntries();
+        // Look at the label tree structure we want to cleanup
+        var filtered = allEntries.filter(function(entry) {
+            return entry.name.startsWith("d/") && !entry.name.startsWith("d/x") && !entry.name.startsWith("d/t");
+        });
+        filtered.forEach(function(entry) {
+            console.log("Filtered label: " + entry.name);
         });
 
-        for (var i = 0; i < emptyLabels.length; i++){
-            var labelName = emptyLabels[i].getName();
-            console.log('Deleting empty label ' + labelName);   
-            
+        var empty = filtered.filter(function(entry) {
+            return GMailLabelUtils.isTreeEmpty(entry, allEntries);
+        });
+
+        for (var i = 0; i < empty.length; i++) {
+            console.log('Deleting empty label ' + empty[i].name);
+
             if (config && !config.debug) {
-                console.log("Deleted: " + emptyLabels[i].getName());
-                emptyLabels[i].deleteLabel();
+                empty[i].label.deleteLabel();
+                console.log("Deleted: " + empty[i].name);
             } else {
-                console.log("Would delete: " + emptyLabels[i].getName());
+                console.log("Would delete: " + empty[i].name);
             }
         }
 
